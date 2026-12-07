@@ -1,157 +1,96 @@
-"""CLI entry point for converting text documents to embeddings and storing them in FAISS."""
+"""Convert sample text to embeddings, save them in FAISS, and verify storage."""
 
 from __future__ import annotations
 
-import argparse
+import json
 from pathlib import Path
+from typing import TypedDict
 
-from vector_store import (
-    DEFAULT_DOCUMENTS_PATH,
-    DEFAULT_MODEL_NAME,
-    DEFAULT_STORAGE_DIR,
-    FaissTextVectorStore,
-    load_sample_documents,
-)
+import faiss
+import numpy as np
+from sentence_transformers import SentenceTransformer
 
-DEFAULT_DEMO_QUERIES = [
-    "How do astronomers find planets around distant stars?",
-    "Which library performs fast similarity search over dense vectors?",
-    "What foods support cardiovascular health?",
+MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+DOCUMENTS = [
+    "Artificial intelligence enables machines to perform intelligent tasks.",
+    "Machine learning is a branch of artificial intelligence.",
+    "Cyber security protects computer systems from digital attacks.",
+    "Python is a popular programming language.",
+    "Deep learning uses neural networks to learn from data.",
 ]
+OUTPUT_DIR = Path(__file__).resolve().parent
+INDEX_PATH = OUTPUT_DIR / "faiss_index.bin"
+DOCUMENTS_PATH = OUTPUT_DIR / "documents.json"
 
 
-def run_build_and_verify(
-    documents_path: Path,
-    storage_dir: Path,
-    model_name: str,
-    top_k: int,
-) -> FaissTextVectorStore:
-    """Build embeddings from sample documents, store them in FAISS, and verify persistence."""
-    print(f"1. Loading sample documents from: {documents_path}")
-    documents = load_sample_documents(documents_path)
-    print(f"   Loaded {len(documents)} documents:")
-    for doc in documents:
-        print(f"   - [{doc['id']}] {doc['title']}")
+class BuildResult(TypedDict):
+    """Summary of generated and verified vector storage."""
 
-    print(f"\n2. Loading Hugging Face embedding model: {model_name}")
-    store = FaissTextVectorStore(model_name=model_name)
-
-    print("\n3. Converting text documents into numerical vectors and storing in FAISS...")
-    embeddings = store.add_documents(documents)
-    preview = ", ".join(f"{value:.4f}" for value in embeddings[0][:6])
-    print(f"   Generated embeddings shape: {embeddings.shape}, dtype: {embeddings.dtype}")
-    print(f"   Sample vector preview (doc-1, first 6 dims): [{preview}, ...]")
-
-    index_path, metadata_path = store.save(storage_dir)
-    print(f"\n4. Saved FAISS index to: {index_path}")
-    print(f"   Saved original text metadata to: {metadata_path}")
-
-    print("\n5. Reloading FAISS index from disk and verifying stored vectors...")
-    reloaded_store = FaissTextVectorStore.load(storage_dir, model=store.model)
-    summary = reloaded_store.verify_storage(expected_embeddings=embeddings)
-    print("   Verification passed:")
-    print(f"   - Stored vectors in FAISS (ntotal): {summary['vector_count']}")
-    print(f"   - Paired text records: {summary['metadata_count']}")
-    print(f"   - Vector dimension: {summary['dimension']}")
-    print(f"   - Reconstructed vectors match generated embeddings: {summary['embeddings_match_reconstructed']}")
-    print(f"   - Max reconstruction error: {summary['max_reconstruction_diff']:.2e}")
-    print(f"   - Exact-text self-retrieval passed: {summary['self_retrieval_passed']}")
-
-    print("\n6. Sample semantic similarity queries against stored FAISS vectors:")
-    for query in DEFAULT_DEMO_QUERIES:
-        print(f"\n   Query: \"{query}\"")
-        for rank, hit in enumerate(reloaded_store.search(query, top_k=top_k), start=1):
-            print(
-                f"   #{rank} [score={hit['score']:.4f}, faiss_id={hit['faiss_id']}, id={hit['id']}] "
-                f"{hit['title']}: {hit['text']}"
-            )
-    return reloaded_store
+    embedding_shape: tuple[int, ...]
+    vector_count: int
+    index_path: Path
+    documents_path: Path
+    documents: list[str]
 
 
-def run_single_query(
-    query: str,
-    documents_path: Path,
-    storage_dir: Path,
-    model_name: str,
-    top_k: int,
-    rebuild: bool,
-) -> None:
-    """Query an existing FAISS store, building it first if missing or requested."""
-    if rebuild or not (storage_dir / "faiss_index.bin").exists():
-        store = run_build_and_verify(documents_path, storage_dir, model_name, top_k)
-    else:
-        store = FaissTextVectorStore.load(storage_dir)
+def build_and_verify(
+    documents: list[str] = DOCUMENTS,
+    output_dir: Path = OUTPUT_DIR,
+) -> BuildResult:
+    """Embed the documents, save them, reload them, and verify the saved data."""
+    if not documents or any(not text.strip() for text in documents):
+        raise ValueError("Provide at least one non-empty document.")
 
-    print(f"\nSearch results for query: \"{query}\"")
-    for rank, hit in enumerate(store.search(query, top_k=top_k), start=1):
-        print(
-            f"#{rank} [score={hit['score']:.4f}, faiss_id={hit['faiss_id']}, id={hit['id']}] "
-            f"{hit['title']}: {hit['text']}"
-        )
-
-
-def parse_args() -> argparse.Namespace:
-    """Parse CLI arguments for building, verifying, or querying the FAISS vector store."""
-    parser = argparse.ArgumentParser(
-        description="Convert text documents into all-MiniLM-L6-v2 embeddings and store them in FAISS."
+    model = SentenceTransformer(MODEL_NAME)
+    embeddings = model.encode(
+        documents,
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+        show_progress_bar=False,
     )
-    parser.add_argument(
-        "--documents",
-        type=Path,
-        default=DEFAULT_DOCUMENTS_PATH,
-        help="Path to the JSON file containing sample documents.",
+    embeddings = np.ascontiguousarray(embeddings, dtype=np.float32)
+
+    index = faiss.IndexFlatIP(embeddings.shape[1])
+    index.add(embeddings)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    index_path = output_dir / "faiss_index.bin"
+    documents_path = output_dir / "documents.json"
+    faiss.write_index(index, str(index_path))
+    documents_path.write_text(json.dumps(documents, indent=2), encoding="utf-8")
+
+    saved_index = faiss.read_index(str(index_path))
+    saved_documents = json.loads(documents_path.read_text(encoding="utf-8"))
+    saved_embeddings = np.vstack(
+        [saved_index.reconstruct(vector_id) for vector_id in range(saved_index.ntotal)]
     )
-    parser.add_argument(
-        "--storage-dir",
-        type=Path,
-        default=DEFAULT_STORAGE_DIR,
-        help="Directory where the FAISS index and text metadata are stored.",
-    )
-    parser.add_argument(
-        "--model",
-        type=str,
-        default=DEFAULT_MODEL_NAME,
-        help="Hugging Face sentence-transformers model identifier.",
-    )
-    parser.add_argument(
-        "--query",
-        type=str,
-        default=None,
-        help="Optional text query to search against the stored FAISS vectors.",
-    )
-    parser.add_argument(
-        "--top-k",
-        type=int,
-        default=2,
-        help="Number of top similar documents to display per query.",
-    )
-    parser.add_argument(
-        "--rebuild",
-        action="store_true",
-        help="Rebuild the FAISS index from the sample documents before querying.",
-    )
-    return parser.parse_args()
+
+    if saved_index.ntotal != len(documents) or saved_documents != documents:
+        raise RuntimeError("Stored vectors and documents do not match the input.")
+    if not np.allclose(saved_embeddings, embeddings):
+        raise RuntimeError("Stored FAISS vectors do not match the generated embeddings.")
+
+    return {
+        "embedding_shape": embeddings.shape,
+        "vector_count": int(saved_index.ntotal),
+        "index_path": index_path,
+        "documents_path": documents_path,
+        "documents": saved_documents,
+    }
 
 
 def main() -> None:
-    """Run the text-to-vector build, storage, verification, and optional query flow."""
-    args = parse_args()
-    if args.query:
-        run_single_query(
-            query=args.query,
-            documents_path=args.documents,
-            storage_dir=args.storage_dir,
-            model_name=args.model,
-            top_k=args.top_k,
-            rebuild=args.rebuild,
-        )
-    else:
-        run_build_and_verify(
-            documents_path=args.documents,
-            storage_dir=args.storage_dir,
-            model_name=args.model,
-            top_k=args.top_k,
-        )
+    """Run the text-to-vector storage example."""
+    result = build_and_verify()
+    print(f"Embedding shape: {result['embedding_shape']}")
+    print(f"Vectors stored: {result['vector_count']}")
+    print(f"FAISS index saved to: {result['index_path']}")
+    print(f"Original documents saved to: {result['documents_path']}")
+    print("\nVerification results")
+    for vector_id, document in enumerate(result["documents"]):
+        print(f"\nVector ID: {vector_id}")
+        print(f"Original text: {document}")
+    print("\nStorage verification successful!")
 
 
 if __name__ == "__main__":
